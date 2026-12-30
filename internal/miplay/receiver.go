@@ -18,8 +18,7 @@ var ErrDeviceBusy = errors.New("sound card is busy")
 
 // controlIdleTimeout bounds how long an authenticated control session may go
 // completely silent before it is reaped. Phones heartbeat every few seconds
-// for the whole life of a session, including while the user browses the 妙播
-// panel without casting, so a minute of silence means the peer is gone even
+// for the whole life of a session, including while the user browses the 濠电姷鏁告慨鐑姐€傛禒瀣婵犻潧顑嗛崑锟犳煥閺囩偛鈧摜绮?// panel without casting, so a minute of silence means the peer is gone even
 // when the TCP connection was never closed.
 const controlIdleTimeout = 60 * time.Second
 
@@ -87,6 +86,9 @@ type Receiver struct {
 	lastSession *SessionSummary
 	startedAt   time.Time
 	closed      bool
+
+	timerMu sync.Mutex
+	timer   *timerClient
 }
 
 // sessionRuntime tracks the single active control session. All mutable
@@ -109,6 +111,7 @@ type sessionRuntime struct {
 	wfdEvents     int
 	mediaFrames   int64
 	mediaBytes    int64
+	timeOffsetUS  int64
 	lastError     string
 }
 
@@ -371,8 +374,48 @@ func (r *Receiver) beginSession(report *sessionRuntime) bool {
 	return true
 }
 
+// startTimer (re)starts the SyncEx client for the phone-provided timer server.
+func (r *Receiver) startTimer(endpoint string) {
+	addr, err := timerEndpointHostPort(endpoint)
+	if err != nil {
+		r.logger.Warn("miplay timer endpoint invalid", "endpoint", endpoint, "error", err)
+		return
+	}
+	r.timerMu.Lock()
+	if r.timer != nil {
+		r.timer.stop()
+	}
+	tc := newTimerClient(addr, r.logger)
+	r.timer = tc
+	r.timerMu.Unlock()
+	tc.start()
+	r.logger.Info("timer client started", "addr", addr)
+}
+
+// timerOffset returns the latest phone_clock - local_clock offset (µs).
+func (r *Receiver) timerOffset() (int64, bool) {
+	r.timerMu.Lock()
+	tc := r.timer
+	r.timerMu.Unlock()
+	if tc == nil {
+		return 0, false
+	}
+	return tc.offset()
+}
+
+func (r *Receiver) stopTimer() {
+	r.timerMu.Lock()
+	tc := r.timer
+	r.timer = nil
+	r.timerMu.Unlock()
+	if tc != nil {
+		tc.stop()
+	}
+}
+
 // endSession tears down all session resources and frees the output slot.
 func (r *Receiver) endSession(report *sessionRuntime) {
+	r.stopTimer()
 	r.pipeline.Stop()
 	if report.cancelWFD != nil {
 		report.cancelWFD()
@@ -424,7 +467,10 @@ func (r *Receiver) runWFD(ctx context.Context, request OpenDeviceRequest, sessio
 	rtspCtx, cancelRTSP := context.WithCancel(ctx)
 	defer cancelRTSP()
 	go func() {
-		rtspDone <- r.runRTSPControl(rtspCtx, rtspConnection, request.Host, rtspReadyCh)
+		rtspDone <- r.runRTSPControl(rtspCtx, rtspConnection, request.Host, rtspReadyCh, func(offsetUS int64) {
+			r.logger.Info("miplay TIME_OFFSET received", "time_offset_us", offsetUS, "time_offset_ms", float64(offsetUS)/1000)
+			report.setTimeOffsetUS(offsetUS)
+		})
 	}()
 	select {
 	case <-rtspReadyCh:
@@ -444,6 +490,21 @@ func (r *Receiver) runWFD(ctx context.Context, request OpenDeviceRequest, sessio
 	report.setRTSPReady(true)
 	r.logger.Info("miplay WFD RTSP session ready", "source", target)
 
+	// The phone pushes the media stream over the MPT (KCP/UDP) transport on
+	// the negotiated client_port. Start the UDP receiver alongside the TCP
+	// interleaved loop; whichever carries data feeds the pipeline.
+	mptDone := make(chan struct{})
+	go func() {
+		defer close(mptDone)
+		if err := r.runMPTMedia(ctx.Done(), report, r.logger, 47000, func() {
+			if notifyErr := session.MediaStarted(writer.write); notifyErr != nil {
+				r.logger.Warn("miplay media-started notification failed", "error", notifyErr)
+			}
+		}); err != nil {
+			r.logger.Warn("mpt udp receiver ended", "error", err)
+		}
+	}()
+
 	mediaDecoder := NewMediaFrameDecoder()
 	mediaBuffer := make([]byte, 32*1024)
 	firstPayload := true
@@ -460,7 +521,17 @@ func (r *Receiver) runWFD(ctx context.Context, request OpenDeviceRequest, sessio
 			if ctx.Err() != nil {
 				return nil
 			}
-			return fmt.Errorf("media read: %w", err)
+			// MPT sessions carry media over UDP (KCP); the TCP media leg is
+			// idle and the phone may close it while the MPT stream is still
+			// flowing. Keep the session alive and wait for the control leg
+			// to close instead of tearing the whole cast down.
+			r.logger.Info("tcp media leg closed, waiting on the session", "error", err)
+			select {
+			case <-ctx.Done():
+			case <-time.After(10 * time.Second):
+				r.logger.Info("tcp media leg closed and no session end; releasing the slot")
+			}
+			return nil
 		}
 		frames, err := mediaDecoder.Feed(mediaBuffer[:length])
 		if err != nil {
@@ -496,8 +567,18 @@ func (r *Receiver) runWFD(ctx context.Context, request OpenDeviceRequest, sessio
 
 // runRTSPControl drives the RTSP ladder on the first source connection and
 // signals rtspReadyCh once the session reaches READY.
-func (r *Receiver) runRTSPControl(ctx context.Context, connection net.Conn, sourceAddress string, rtspReadyCh chan<- struct{}) error {
+func (r *Receiver) runRTSPControl(ctx context.Context, connection net.Conn, sourceAddress string, rtspReadyCh chan<- struct{}, onTimeOffset func(int64)) error {
 	session := NewReceiverRtspSession(sourceAddress)
+	if onTimeOffset != nil {
+		session.SetTimeOffsetCallback(onTimeOffset)
+	}
+	session.SetTimerEndpointCallback(func(endpoint string) {
+		r.logger.Info("miplay timer endpoint", "endpoint", endpoint)
+		r.startTimer(endpoint)
+	})
+	session.SetDebugLog(func(format string, args ...any) {
+		r.logger.Debug("rtsp inbound: "+format, args...)
+	})
 	decoder := NewRTSPDecoder()
 	buffer := make([]byte, 16*1024)
 	for {
@@ -749,4 +830,16 @@ func (s *sessionRuntime) summary(session *LegacyReceiverSession) *SessionSummary
 		Error:         s.lastError,
 		Trace:         session.Trace(),
 	}
+}
+
+func (s *sessionRuntime) setTimeOffsetUS(v int64) {
+	s.mu.Lock()
+	s.timeOffsetUS = v
+	s.mu.Unlock()
+}
+
+func (s *sessionRuntime) TimeOffsetUS() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.timeOffsetUS
 }

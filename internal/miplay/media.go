@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/miplay-bridge/miplay-bridge/internal/config"
@@ -192,13 +194,32 @@ type Pipeline struct {
 	logger *slog.Logger
 
 	mu     sync.Mutex
-	ffmpeg *exec.Cmd
+	ffmpeg *exec.Cmd // ffmpeg, or the fdkaacdec decoder when FdkaacPath is set
 	aplay  *exec.Cmd
 	stdin  io.WriteCloser
+	// demux extracts ADTS frames from MPEG-TS when using the fdk-aac decoder.
+	demux *aacDemuxer
+	// fdkDec is the in-process fdk-aac decoder (cgo). When set, decoding and
+	// PCM output happen inside this process (like the Xiaomi PC receiver's
+	// Decoder + AudioSink), with aplay only as the final ALSA writer.
+	fdkDec   *fdkDecoder
+	inProc   bool
+	aplayIn  io.WriteCloser
 
 	stats    PipelineStats
 	ffmpegEP *lineRing
 	aplayEP  *lineRing
+
+	// pcmTrim, when set, returns how many PCM bytes to discard from the
+	// ffmpeg output (like the PC receiver's SyncPlayer outPCM "drop size[N]").
+	pcmTrim func() int64
+}
+
+// SetPCMTrim installs the PCM-level correction hook (bytes to drop).
+func (p *Pipeline) SetPCMTrim(fn func() int64) {
+	p.mu.Lock()
+	p.pcmTrim = fn
+	p.mu.Unlock()
 }
 
 // NewPipeline creates the pipeline for the configured ALSA device.
@@ -214,11 +235,11 @@ func NewPipeline(cfg config.Config, logger *slog.Logger) *Pipeline {
 	}
 }
 
-// Start launches ffmpeg and aplay. Starting twice is a no-op.
+// Start launches the decoder and aplay. Starting twice is a no-op.
 func (p *Pipeline) Start() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.ffmpeg != nil {
+	if p.ffmpeg != nil || p.inProc {
 		return nil
 	}
 	aplay := exec.Command(p.cfg.AplayPath,
@@ -231,6 +252,37 @@ func (p *Pipeline) Start() error {
 		"-q",
 	)
 	aplay.Stderr = &logPipe{ring: p.aplayEP, logger: p.logger, prefix: "aplay"}
+
+	if p.cfg.FdkaacPath != "" {
+		// In-process fdk-aac path (mirrors the Xiaomi PC receiver: Decoder +
+		// AudioSink in one process). TS is demuxed in Go, decoded with
+		// libfdk-aac via cgo, and PCM is written straight into aplay.
+		fdk, err := newFdkDecoder()
+		if err != nil {
+			return err
+		}
+		aplayIn, err := aplay.StdinPipe()
+		if err != nil {
+			fdk.Close()
+			return fmt.Errorf("open aplay stdin: %w", err)
+		}
+		if err := aplay.Start(); err != nil {
+			fdk.Close()
+			return fmt.Errorf("start %s on %s: %w (aplay log: %s)", p.cfg.AplayPath, p.cfg.ALSAHardwareDevice(), err, p.aplayEP.String())
+		}
+		p.aplay = aplay
+		p.aplayIn = aplayIn
+		p.fdkDec = fdk
+		p.demux = newAACDemuxer()
+		p.inProc = true
+		p.stats = PipelineStats{Running: true, FFmpegAlive: true, AplayAlive: true}
+		p.logger.Info("miplay realtime pipeline started (in-process fdk-aac)",
+			"device", p.cfg.ALSAHardwareDevice(),
+			"aplay_buffer_us", p.cfg.MiPlayAlsaBufferUS,
+			"aplay_pid", aplay.Process.Pid,
+		)
+		return nil
+	}
 
 	ffmpeg := exec.Command(p.cfg.FFmpegPath,
 		"-hide_banner",
@@ -253,11 +305,25 @@ func (p *Pipeline) Start() error {
 	if err != nil {
 		return fmt.Errorf("open ffmpeg stdout: %w", err)
 	}
-	aplay.Stdin = decoded
+	aplayPipe, err := aplay.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("open aplay stdin: %w", err)
+	}
+	if p.pcmTrim != nil {
+		// PCM middle layer: ffmpeg stdout -> drop/keep -> aplay stdin.
+		go p.pumpPCM(decoded, aplayPipe)
+	} else {
+		// Direct wiring: let aplay read ffmpeg's stdout.
+		go func() {
+			_, _ = io.Copy(aplayPipe, decoded)
+			_ = aplayPipe.Close()
+		}()
+	}
 	stdin, err := ffmpeg.StdinPipe()
 	if err != nil {
 		return fmt.Errorf("open ffmpeg stdin: %w", err)
 	}
+	shrinkWritePipe(stdin, 4096)
 
 	if err := aplay.Start(); err != nil {
 		return fmt.Errorf("start %s on %s: %w (aplay log: %s)", p.cfg.AplayPath, p.cfg.ALSAHardwareDevice(), err, p.aplayEP.String())
@@ -281,9 +347,61 @@ func (p *Pipeline) Start() error {
 	return nil
 }
 
-// Write feeds one validated MPEG-TS payload into ffmpeg.
+// Write feeds one validated MPEG-TS payload into the decoder.
 func (p *Pipeline) Write(transportStream []byte) error {
 	p.mu.Lock()
+	if p.inProc {
+		demux := p.demux
+		fdk := p.fdkDec
+		aplayIn := p.aplayIn
+		if fdk == nil || aplayIn == nil {
+			p.mu.Unlock()
+			return protocolErrorf("pipeline is not running")
+		}
+		if p.stats.FirstFrameAt.IsZero() {
+			p.stats.FirstFrameAt = time.Now().UTC()
+		}
+		p.stats.Frames++
+		p.stats.Bytes += int64(len(transportStream))
+		p.mu.Unlock()
+		adts := demux.Feed(transportStream)
+		if len(adts) == 0 {
+			return nil
+		}
+		// Decode each ADTS frame in-process and hand the PCM to aplay.
+		for len(adts) > 0 {
+			pcm, consumed := fdk.Decode(adts)
+			if consumed <= 0 {
+				break
+			}
+			adts = adts[consumed:]
+			if len(pcm) == 0 {
+				continue
+			}
+			// PC-style micro trim: drop a few PCM bytes (one sample = 4 bytes)
+			// so the heard position catches up without distorting the audio.
+			if p.pcmTrim != nil {
+				if trim := p.pcmTrim(); trim > 0 {
+					if int(trim) < len(pcm) {
+						pcm = pcm[trim:]
+					} else {
+						pcm = nil
+					}
+				}
+			}
+			if len(pcm) == 0 {
+				continue
+			}
+			if _, err := aplayIn.Write(pcm); err != nil {
+				p.mu.Lock()
+				p.stats.LastError = fmt.Sprintf("aplay stdin: %v (aplay log: %s)", err, p.aplayEP.String())
+				p.mu.Unlock()
+				return fmt.Errorf("write to aplay: %w", err)
+			}
+		}
+		return nil
+	}
+
 	ffmpeg := p.ffmpeg
 	stdin := p.stdin
 	if ffmpeg == nil || stdin == nil {
@@ -299,9 +417,9 @@ func (p *Pipeline) Write(transportStream []byte) error {
 
 	if _, err := stdin.Write(transportStream); err != nil {
 		p.mu.Lock()
-		p.stats.LastError = fmt.Sprintf("ffmpeg stdin: %v (ffmpeg log: %s)", err, p.ffmpegEP.String())
+		p.stats.LastError = fmt.Sprintf("decoder stdin: %v (decoder log: %s)", err, p.ffmpegEP.String())
 		p.mu.Unlock()
-		return fmt.Errorf("write to ffmpeg: %w", err)
+		return fmt.Errorf("write to decoder: %w", err)
 	}
 	return nil
 }
@@ -313,9 +431,15 @@ func (p *Pipeline) Stop() {
 	ffmpeg := p.ffmpeg
 	aplay := p.aplay
 	stdin := p.stdin
+	aplayIn := p.aplayIn
+	fdk := p.fdkDec
+	inProc := p.inProc
 	p.ffmpeg = nil
 	p.aplay = nil
 	p.stdin = nil
+	p.aplayIn = nil
+	p.fdkDec = nil
+	p.inProc = false
 	running := ffmpeg != nil || aplay != nil
 	p.stats.Running = false
 	p.stats.FFmpegAlive = false
@@ -327,6 +451,14 @@ func (p *Pipeline) Stop() {
 	}
 	if stdin != nil {
 		_ = stdin.Close()
+	}
+	if inProc {
+		if aplayIn != nil {
+			_ = aplayIn.Close()
+		}
+		if fdk != nil {
+			fdk.Close()
+		}
 	}
 	waitWithGrace(ffmpeg, 3*time.Second)
 	waitWithGrace(aplay, 3*time.Second)
@@ -352,11 +484,11 @@ func waitWithGrace(command *exec.Cmd, grace time.Duration) {
 	}
 }
 
-// Running reports whether both child processes are live.
+// Running reports whether the pipeline is active.
 func (p *Pipeline) Running() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.ffmpeg != nil
+	return p.ffmpeg != nil || p.inProc
 }
 
 // Stats returns the pipeline snapshot.
@@ -371,4 +503,67 @@ func (p *Pipeline) Stats() PipelineStats {
 		stats.AplayAlive = true
 	}
 	return stats
+}
+
+// pumpPCM forwards ffmpeg's PCM output to aplay, discarding the number of
+// bytes requested by the sync servo's trim hook. PCM is s16le stereo 48 kHz:
+// 4 bytes per frame, 192 bytes per millisecond.
+func (p *Pipeline) pumpPCM(src io.Reader, dst io.WriteCloser) {
+	buf := make([]byte, 16*1024)
+	var trimRemaining int64
+	trimmedTotal := int64(0)
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			off := 0
+			for off < len(chunk) {
+				if trimRemaining <= 0 {
+					if fn := p.getTrim(); fn != nil {
+						trimRemaining = fn()
+					}
+				}
+				if trimRemaining > 0 {
+					take := int(trimRemaining)
+					if take > len(chunk)-off {
+						take = len(chunk) - off
+					}
+					off += take
+					trimRemaining -= int64(take)
+					trimmedTotal += int64(take)
+					continue
+				}
+				// No trim: write the remainder.
+				if _, werr := dst.Write(chunk[off:]); werr != nil {
+					_ = dst.Close()
+					return
+				}
+				off = len(chunk)
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	if trimmedTotal > 0 && p.logger != nil {
+		p.logger.Info("pcm trim finished", "dropped_bytes", trimmedTotal)
+	}
+	_ = dst.Close()
+}
+
+func (p *Pipeline) getTrim() func() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.pcmTrim
+}
+
+// shrinkWritePipe lowers the capacity of a pipe to size bytes so that ahead-of-
+// time writes cannot pile up hundreds of milliseconds of audio in the kernel
+// buffer (the default 64 KiB stdin pipe holds ~1 s of MPEG-TS).
+func shrinkWritePipe(w io.WriteCloser, size int) {
+	f, ok := w.(*os.File)
+	if !ok {
+		return
+	}
+	_, _, _ = syscall.Syscall(syscall.SYS_FCNTL, uintptr(f.Fd()), 1031 /* F_SETPIPE_SZ */, uintptr(size))
 }

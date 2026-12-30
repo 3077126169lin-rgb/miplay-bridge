@@ -103,6 +103,10 @@ type Config struct {
 	MiPlayAlsaBufferUS int
 	// FFmpegPath is the MPEG-TS/AAC decoder binary of the realtime pipeline.
 	FFmpegPath string
+	// FdkaacPath is the raw ADTS AAC decoder (fdk-aac) binary. When non-empty
+	// the pipeline feeds ADTS frames (extracted from MPEG-TS in Go) straight to
+	// this decoder instead of ffmpeg.
+	FdkaacPath string
 	// AplayPath is the raw-PCM ALSA output binary of the realtime pipeline.
 	AplayPath string
 
@@ -166,6 +170,7 @@ func Default() Config {
 		MiPlayHandshakeTimeout: 15 * time.Second,
 		MiPlayAlsaBufferUS:     200000,
 		FFmpegPath:             "ffmpeg",
+		FdkaacPath:             "",
 		AplayPath:              "aplay",
 
 		DLNAEnabled:      true,
@@ -276,6 +281,9 @@ func Load() (Config, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv("FFMPEG_PATH")); v != "" {
 		cfg.FFmpegPath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FDKAAC_PATH")); v != "" {
+		cfg.FdkaacPath = v
 	}
 	if v := strings.TrimSpace(os.Getenv("APLAY_PATH")); v != "" {
 		cfg.AplayPath = v

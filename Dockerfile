@@ -18,11 +18,12 @@ FROM golang:1.24-alpine AS build
 # 版本号在构建期注入：CI 发布流水线传入 git tag（如 0.1.0），
 # 本地构建不传时回落为 dev，避免与正式发布版本混淆。
 ARG VERSION=dev
+RUN apk add --no-cache gcc musl-dev fdk-aac-dev
 WORKDIR /src
 COPY go.mod ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
+RUN CGO_ENABLED=1 GOOS=linux go build -trimpath \
     -ldflags "-s -w -X github.com/miplay-bridge/miplay-bridge/internal/api.Version=${VERSION}" \
     -o /out/miplay-bridge ./cmd/miplay-bridge
 
@@ -37,8 +38,9 @@ LABEL org.opencontainers.image.title="MiPlay Bridge" \
 
 # mpd        : 播放内核（独立进程，GPL-2.0，不修改其代码）
 # alsa-utils : amixer（Auto-Mute 初始化/硬件音量）与 aplay（妙播实时输出端）
-# ffmpeg     : 妙播实时流 MPEG-TS/AAC -> PCM 解码（独立进程，不修改其代码）
-RUN apk add --no-cache mpd alsa-utils ffmpeg ca-certificates tzdata \
+# fdk-aac    : 与小米电脑端 MiPCAudio 相同的 AAC 解码库（进程内解码）
+# ffmpeg     : 遗留兜底解码（独立进程，不修改其代码）
+RUN apk add --no-cache mpd alsa-utils ffmpeg fdk-aac ca-certificates tzdata \
     && mkdir -p /var/lib/mpd/playlists /music /data
 
 COPY --from=build /out/miplay-bridge /usr/local/bin/miplay-bridge
@@ -49,6 +51,7 @@ ENV BRIDGE_PORT=8092 \
     ALSA_PCM_DEVICE=0 \
     MPD_MIXER_CONTROL=Headphone \
     MIPLAY_CONTROL_PORT=8899 \
+    FDKAAC_PATH=in-process \
     TZ=Asia/Shanghai
 
 # 8092/tcp HTTP（API/控制台/DLNA 描述），8899/tcp 妙播控制，1900/udp SSDP

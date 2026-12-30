@@ -190,7 +190,7 @@ func TestReceiverRtspSessionLadder(t *testing.T) {
 
 	// 4. The source confirms the selection.
 	selection := rtspRequest("SET_PARAMETER rtsp://192.168.1.20/wfd1.0 RTSP/1.0", "3", nil,
-		[]byte("wfd_audio_codecs: AAC 00000001 00\r\nwfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n"))
+		[]byte("wfd_audio_codecs: AAC 00000001 00\r\nwfd_client_rtp_ports: RTP/AVP/MPT;unicast 0 0 mode=play\r\n"))
 	if _, err := session.Process(selection); err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestReceiverRtspSessionLadder(t *testing.T) {
 	if len(transition.Writes) != 2 {
 		t.Fatalf("writes = %d, want the response plus SETUP", len(transition.Writes))
 	}
-	if !strings.Contains(string(transition.Writes[1]), "Transport:RTP/AVP/TCP;interleaved=0-1") {
+	if !strings.Contains(string(transition.Writes[1]), "Transport:RTP/AVP/MPT") {
 		t.Fatalf("SETUP = %q", transition.Writes[1])
 	}
 
@@ -252,10 +252,17 @@ func TestReceiverRtspSessionRejectsUnexpectedMessages(t *testing.T) {
 	if _, err := session.Process(rtspRequest("GET_PARAMETER rtsp://source/wfd1.0 RTSP/1.0", "2", nil, nil)); err == nil {
 		t.Fatal("a non-OPTIONS first message must be rejected")
 	}
-	// A wrong CSeq is a protocol violation.
+	// Sources may start their CSeq numbering at a different value (e.g. 2);
+	// the first observed value becomes the baseline instead of being rejected.
 	session = NewReceiverRtspSession("192.168.1.20")
-	if _, err := session.Process(rtspRequest("OPTIONS * RTSP/1.0", "5", nil, nil)); err == nil {
-		t.Fatal("a wrong CSeq must be rejected")
+	if _, err := session.Process(rtspRequest("OPTIONS * RTSP/1.0", "5", nil, nil)); err != nil {
+		t.Fatalf("a non-1 starting CSeq must be accepted: %v", err)
+	}
+	if _, err := session.Process(rtspRequest("RTSP/1.0 200 OK", "5", nil, nil)); err != nil {
+		t.Fatalf("offset options ack must be accepted: %v", err)
+	}
+	if _, err := session.Process(rtspRequest("GET_PARAMETER rtsp://source/wfd1.0 RTSP/1.0", "6", nil, nil)); err != nil {
+		t.Fatalf("offset GET_PARAMETER must be accepted: %v", err)
 	}
 	// A SETUP response without a Session header breaks the ladder.
 	session = NewReceiverRtspSession("192.168.1.20")
@@ -292,7 +299,40 @@ func TestReceiverRtspSessionRejectsUnexpectedMessages(t *testing.T) {
 	// Unknown ready-state methods stop the session.
 	session = NewReceiverRtspSession("192.168.1.20")
 	driveSession(t, session, RTSPReady)
-	if _, err := session.Process(rtspRequest("PLAY rtsp://source/wfd1.0/streamid=0 RTSP/1.0", "9", nil, nil)); err == nil {
-		t.Fatal("an unknown ready-state method must be rejected")
+	if _, err := session.Process(rtspRequest("PLAY rtsp://source/wfd1.0/streamid=0 RTSP/1.0", "9", nil, nil)); err != nil {
+		t.Fatalf("an unknown ready-state method must not tear the session down: %v", err)
+	}
+}
+
+func TestReceiverRtspSessionPlayAnsweredByTimeOffset(t *testing.T) {
+	session := NewReceiverRtspSession("192.168.1.20")
+	driveSession(t, session, RTSPAwaitingPlayAck)
+	if session.Phase() != RTSPAwaitingPlayAck {
+		t.Fatalf("phase = %s", session.Phase())
+	}
+	transition, err := session.Process(rtspRequest("TIME_OFFSET rtsp://localhost/wfd1.0 RTSP/1.0", "3", map[string]string{"TimeOffset": "125000"}, nil))
+	if err != nil {
+		t.Fatalf("TIME_OFFSET as PLAY reply must be accepted: %v", err)
+	}
+	if !transition.Ready {
+		t.Fatal("session must be ready after TIME_OFFSET")
+	}
+	if session.Phase() != RTSPReady {
+		t.Fatalf("phase = %s, want ready", session.Phase())
+	}
+}
+
+func TestReceiverRtspSessionTimeOffsetAfterSetup(t *testing.T) {
+	session := NewReceiverRtspSession("192.168.1.20")
+	driveSession(t, session, RTSPAwaitingSetupAck)
+	if session.Phase() != RTSPAwaitingSetupAck {
+		t.Fatalf("phase = %s", session.Phase())
+	}
+	transition, err := session.Process(rtspRequest("TIME_OFFSET rtsp://localhost/wfd1.0 RTSP/1.0", "6", map[string]string{"TimeOffset": "125000"}, nil))
+	if err != nil {
+		t.Fatalf("TIME_OFFSET right after SETUP must be accepted: %v", err)
+	}
+	if !transition.Ready || session.Phase() != RTSPReady {
+		t.Fatalf("ready=%v phase=%s, want ready after TIME_OFFSET", transition.Ready, session.Phase())
 	}
 }

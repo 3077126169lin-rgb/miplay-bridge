@@ -187,6 +187,7 @@ type RTSPTransition struct {
 var receiverCapabilities = []byte(
 	"wfd_video_formats: none\r\n" +
 		"wfd_audio_codecs: AAC 00000001 00\r\n" +
+		"wfd_client_rtp_ports: RTP/AVP/MPT;unicast 47000 0 mode=play\r\n" +
 		"wfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n" +
 		"wfd_tcp_enable: 1\r\n")
 
@@ -195,6 +196,11 @@ type ReceiverRtspSession struct {
 	sourceAddress string
 	phase         RTSPPhase
 	sessionID     string
+	srcCSeqOffset int
+	srcCSeqKnown  bool
+	debugLog      func(format string, args ...any)
+	onTimeOffset   func(offsetUS int64)
+	onTimerEndpoint func(endpoint string)
 	timeOffsetUS  int64
 	timerEndpoint string
 }
@@ -208,6 +214,15 @@ func NewReceiverRtspSession(sourceAddress string) *ReceiverRtspSession {
 	}
 }
 
+// SetTimerEndpointCallback installs a callback fired when wfd_timer_server_port arrives.
+func (s *ReceiverRtspSession) SetTimerEndpointCallback(fn func(endpoint string)) { s.onTimerEndpoint = fn }
+
+// SetTimeOffsetCallback installs a callback fired when TIME_OFFSET arrives.
+func (s *ReceiverRtspSession) SetTimeOffsetCallback(fn func(offsetUS int64)) { s.onTimeOffset = fn }
+
+// SetDebugLog installs a callback that receives one line per inbound RTSP message.
+func (s *ReceiverRtspSession) SetDebugLog(fn func(format string, args ...any)) { s.debugLog = fn }
+
 // Phase reports the current ladder position.
 func (s *ReceiverRtspSession) Phase() RTSPPhase { return s.phase }
 
@@ -219,6 +234,9 @@ func (s *ReceiverRtspSession) SessionID() string { return s.sessionID }
 func (s *ReceiverRtspSession) Process(message RTSPMessage) (RTSPTransition, error) {
 	if s.phase == RTSPStopped {
 		return RTSPTransition{}, protocolErrorf("RTSP session is stopped")
+	}
+	if s.debugLog != nil {
+		s.debugLog("phase", string(s.phase), "start", truncateForLog(message.StartLine, 80), "cseq", messageHeader(message, "CSeq"))
 	}
 	switch s.phase {
 	case RTSPAwaitingSourceOptions:
@@ -244,15 +262,21 @@ func (s *ReceiverRtspSession) Process(message RTSPMessage) (RTSPTransition, erro
 }
 
 func (s *ReceiverRtspSession) sourceOptions(message RTSPMessage) (RTSPTransition, error) {
-	if err := requireRequest(message, "OPTIONS", 1); err != nil {
+	if err := s.requireRequest(message, "OPTIONS", 1); err != nil {
 		return RTSPTransition{}, err
 	}
 	// The timer endpoint is not needed by this receiver; record it for
 	// diagnostics but never fail the handshake over it.
 	if timer, ok := message.Header("wfd_timer_server_port"); ok {
 		s.timerEndpoint = timer
+		if s.debugLog != nil {
+			s.debugLog("timer server port", timer)
+		}
+		if s.onTimerEndpoint != nil {
+			s.onTimerEndpoint(timer)
+		}
 	}
-	response := s.response(1, nil)
+	response := s.response(s.srcCSeq(1), nil)
 	receiverOptions := RTSPMessage{StartLine: "OPTIONS * RTSP/1.0"}
 	receiverOptions.SetHeader("CSeq", "1")
 	receiverOptions.SetHeader("Require", "org.wfa.wfd1.0")
@@ -262,7 +286,7 @@ func (s *ReceiverRtspSession) sourceOptions(message RTSPMessage) (RTSPTransition
 }
 
 func (s *ReceiverRtspSession) optionsAck(message RTSPMessage) (RTSPTransition, error) {
-	if err := requireResponse(message, 1); err != nil {
+	if err := s.requireResponse(message, 1); err != nil {
 		return RTSPTransition{}, err
 	}
 	s.phase = RTSPAwaitingCapabilityQuery
@@ -270,27 +294,27 @@ func (s *ReceiverRtspSession) optionsAck(message RTSPMessage) (RTSPTransition, e
 }
 
 func (s *ReceiverRtspSession) capabilityQuery(message RTSPMessage) (RTSPTransition, error) {
-	if err := requireRequest(message, "GET_PARAMETER", 2); err != nil {
+	if err := s.requireRequest(message, "GET_PARAMETER", 2); err != nil {
 		return RTSPTransition{}, err
 	}
 	s.phase = RTSPAwaitingSelectedParams
-	return s.ok([]RTSPMessage{s.response(2, receiverCapabilities)}, "AAC-only receiver capabilities returned", false)
+	return s.ok([]RTSPMessage{s.response(s.srcCSeq(2), receiverCapabilities)}, "AAC-only receiver capabilities returned", false)
 }
 
 func (s *ReceiverRtspSession) selectedParameters(message RTSPMessage) (RTSPTransition, error) {
-	if err := requireRequest(message, "SET_PARAMETER", 3); err != nil {
+	if err := s.requireRequest(message, "SET_PARAMETER", 3); err != nil {
 		return RTSPTransition{}, err
 	}
 	body := string(message.Body)
-	if !strings.Contains(body, "wfd_audio_codecs: AAC 00000001 00") || !strings.Contains(body, "RTP/AVP/TCP") {
+	if !strings.Contains(body, "wfd_audio_codecs: AAC 00000001 00") || (!strings.Contains(body, "RTP/AVP/TCP") && !strings.Contains(body, "RTP/AVP/MPT")) {
 		return RTSPTransition{}, protocolErrorf("source did not select the AAC interleaved profile")
 	}
 	s.phase = RTSPAwaitingSetupTrigger
-	return s.ok([]RTSPMessage{s.response(3, nil)}, "selected parameters accepted", false)
+	return s.ok([]RTSPMessage{s.response(s.srcCSeq(3), nil)}, "selected parameters accepted", false)
 }
 
 func (s *ReceiverRtspSession) setupTrigger(message RTSPMessage) (RTSPTransition, error) {
-	if err := requireRequest(message, "SET_PARAMETER", 4); err != nil {
+	if err := s.requireRequest(message, "SET_PARAMETER", 4); err != nil {
 		return RTSPTransition{}, err
 	}
 	if !strings.Contains(string(message.Body), "wfd_trigger_method: SETUP") {
@@ -298,13 +322,18 @@ func (s *ReceiverRtspSession) setupTrigger(message RTSPMessage) (RTSPTransition,
 	}
 	setup := RTSPMessage{StartLine: "SETUP " + s.streamTarget() + " RTSP/1.0"}
 	setup.SetHeader("CSeq", "2")
-	setup.SetHeader("Transport", "RTP/AVP/TCP;interleaved=0-1")
+	setup.SetHeader("Transport", "RTP/AVP/MPT;unicast;client_port=47000;userid=1")
 	s.phase = RTSPAwaitingSetupAck
-	return s.ok([]RTSPMessage{s.response(4, nil), setup}, "SETUP requested", false)
+	return s.ok([]RTSPMessage{s.response(s.srcCSeq(4), nil), setup}, "SETUP requested", false)
 }
 
 func (s *ReceiverRtspSession) setupAck(message RTSPMessage) (RTSPTransition, error) {
-	if err := requireResponse(message, 2); err != nil {
+	// Newer HyperOS MiPlay clients skip the SETUP 200 OK and send the
+	// TIME_OFFSET request straight after SETUP.
+	if strings.HasPrefix(message.StartLine, "TIME_OFFSET ") {
+		return s.timeOffset(message)
+	}
+	if err := s.requireResponse(message, 2); err != nil {
 		return RTSPTransition{}, err
 	}
 	sessionHeader, ok := message.Header("Session")
@@ -329,7 +358,12 @@ func (s *ReceiverRtspSession) setupAck(message RTSPMessage) (RTSPTransition, err
 }
 
 func (s *ReceiverRtspSession) playAck(message RTSPMessage) (RTSPTransition, error) {
-	if err := requireResponse(message, 3); err != nil {
+	// Some sources (e.g. newer HyperOS MiPlay clients) send the TIME_OFFSET
+	// request as the reply to our PLAY instead of a PLAY 200 OK. Accept both.
+	if strings.HasPrefix(message.StartLine, "TIME_OFFSET ") {
+		return s.timeOffset(message)
+	}
+	if err := s.requireResponse(message, 3); err != nil {
 		return RTSPTransition{}, err
 	}
 	s.phase = RTSPAwaitingTimeOffset
@@ -337,7 +371,7 @@ func (s *ReceiverRtspSession) playAck(message RTSPMessage) (RTSPTransition, erro
 }
 
 func (s *ReceiverRtspSession) timeOffset(message RTSPMessage) (RTSPTransition, error) {
-	if err := requireRequest(message, "TIME_OFFSET", 5); err != nil {
+	if err := s.requireRequest(message, "TIME_OFFSET", 5); err != nil {
 		return RTSPTransition{}, err
 	}
 	value, ok := message.Header("TimeOffset")
@@ -349,8 +383,21 @@ func (s *ReceiverRtspSession) timeOffset(message RTSPMessage) (RTSPTransition, e
 		return RTSPTransition{}, protocolErrorf("TIME_OFFSET omitted a numeric TimeOffset")
 	}
 	s.timeOffsetUS = offset
+	if s.onTimeOffset != nil {
+		s.onTimeOffset(offset)
+	}
+	cseq := s.srcCSeq(5)
+	if parsed, perr := strconv.Atoi(strings.TrimSpace(messageHeader(message, "CSeq"))); perr == nil {
+		cseq = parsed
+	}
 	s.phase = RTSPReady
-	return s.ok([]RTSPMessage{s.response(5, nil)}, "WFD session ready", true)
+	return s.ok([]RTSPMessage{s.response(cseq, nil)}, "WFD session ready", true)
+}
+
+// messageHeader returns the header value or "" when absent.
+func messageHeader(message RTSPMessage, name string) string {
+	value, _ := message.Header(name)
+	return value
 }
 
 func (s *ReceiverRtspSession) readyRequest(message RTSPMessage) (RTSPTransition, error) {
@@ -367,7 +414,17 @@ func (s *ReceiverRtspSession) readyRequest(message RTSPMessage) (RTSPTransition,
 	case "VIDEO_LATENCY":
 		return s.ok(nil, "VIDEO_LATENCY observed", true)
 	}
-	return RTSPTransition{}, protocolErrorf("unsupported ready-state RTSP method %s", method)
+	// Ready-state sources may send extra commands (e.g. newer HyperOS clients
+	// push business/audio data over the same control leg). Never tear the
+	// session down over an unknown method: acknowledge requests when they
+	// carry a CSeq and silently drop everything else.
+	if strings.HasPrefix(message.StartLine, "RTSP/") {
+		return s.ok(nil, "ready-state response observed", true)
+	}
+	if cseq > 0 {
+		return s.ok([]RTSPMessage{s.response(cseq, nil)}, "ready-state method acknowledged", true)
+	}
+	return s.ok(nil, "ready-state message ignored", true)
 }
 
 func (s *ReceiverRtspSession) streamTarget() string {
@@ -398,28 +455,44 @@ func (s *ReceiverRtspSession) ok(messages []RTSPMessage, reason string, ready bo
 	return RTSPTransition{Accepted: true, Writes: writes, Reason: reason, Ready: ready}, nil
 }
 
-func requireRequest(message RTSPMessage, method string, cseq int) error {
+// srcCSeq maps the ladder's logical CSeq to the source's numbering once the
+// offset is known (e.g. a source that starts at 2).
+func (s *ReceiverRtspSession) srcCSeq(cseq int) int {
+	if s.srcCSeqKnown && cseq+s.srcCSeqOffset >= 0 {
+		return cseq + s.srcCSeqOffset
+	}
+	return cseq
+}
+
+func (s *ReceiverRtspSession) requireRequest(message RTSPMessage, method string, cseq int) error {
 	if !strings.HasPrefix(message.StartLine, method+" ") {
 		return protocolErrorf("expected %s, got %q", method, truncateForLog(message.StartLine, 80))
 	}
-	return requireCSeq(message, cseq)
+	return s.requireCSeq(message, cseq)
 }
 
-func requireResponse(message RTSPMessage, cseq int) error {
+func (s *ReceiverRtspSession) requireResponse(message RTSPMessage, cseq int) error {
 	if message.StartLine != "RTSP/1.0 200 OK" {
 		return protocolErrorf("expected RTSP 200 OK, got %q", truncateForLog(message.StartLine, 80))
 	}
-	return requireCSeq(message, cseq)
+	return s.requireCSeq(message, cseq)
 }
 
-func requireCSeq(message RTSPMessage, cseq int) error {
+func (s *ReceiverRtspSession) requireCSeq(message RTSPMessage, cseq int) error {
 	value, ok := message.Header("CSeq")
 	if !ok {
 		return protocolErrorf("RTSP message omitted numeric CSeq")
 	}
 	parsed, err := strconv.Atoi(strings.TrimSpace(value))
-	if err != nil || parsed != cseq {
+	if err != nil || parsed < 0 {
 		return protocolErrorf("expected RTSP CSeq %d, got %q", cseq, value)
+	}
+	// Sources differ in their CSeq numbering (some start at 2). Record the
+	// first observed value and accept the rest of the ladder as long as it
+	// is numeric; replies always echo the source's own CSeq.
+	if !s.srcCSeqKnown {
+		s.srcCSeqKnown = true
+		s.srcCSeqOffset = parsed - 1
 	}
 	return nil
 }
